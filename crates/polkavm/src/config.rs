@@ -512,6 +512,13 @@ pub struct InterpreterCompilationCost {
     pub per_code_byte_millis: u32,
 }
 
+#[allow(clippy::exhaustive_structs)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct InterpreterMemoryCost {
+    pub per_page_zeroed: u32,
+    pub per_page_copied: u32,
+}
+
 pub trait CustomCodegen: Send + Sync + 'static {
     fn should_emit_ecalli(&self, number: u32, asm: &mut Assembler) -> bool;
 }
@@ -530,6 +537,7 @@ pub struct ModuleConfig {
     pub(crate) cost_model: Option<CostModelKind>,
     pub(crate) is_per_instruction_metering: bool,
     pub(crate) interpreter_compilation_cost: Option<InterpreterCompilationCost>,
+    pub(crate) interpreter_memory_cost: Option<InterpreterMemoryCost>,
 }
 
 impl Default for ModuleConfig {
@@ -553,6 +561,7 @@ impl ModuleConfig {
             cost_model: None,
             is_per_instruction_metering: false,
             interpreter_compilation_cost: None,
+            interpreter_memory_cost: None,
         }
     }
 
@@ -685,6 +694,11 @@ impl ModuleConfig {
         self
     }
 
+    pub fn set_interpreter_memory_cost(&mut self, cost: Option<InterpreterMemoryCost>) -> &mut Self {
+        self.interpreter_memory_cost = cost;
+        self
+    }
+
     #[cfg(feature = "module-cache")]
     pub(crate) fn hash(&self, cost_model: &CostModelKind) -> Option<polkavm_common::hasher::Hash> {
         if self.custom_codegen.is_some() {
@@ -700,6 +714,7 @@ impl ModuleConfig {
             dynamic_paging,
             is_per_instruction_metering,
             interpreter_compilation_cost,
+            interpreter_memory_cost,
             // Deliberately ignored.
             cost_model: _,
             cache_by_hash: _,
@@ -723,6 +738,7 @@ impl ModuleConfig {
 
         use core::hash::Hash;
         interpreter_compilation_cost.hash(&mut hasher);
+        interpreter_memory_cost.hash(&mut hasher);
         match cost_model {
             CostModelKind::Simple(cost_model) => {
                 hasher.update_u32_array([0]);

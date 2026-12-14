@@ -1,8 +1,8 @@
 use crate::mutex::Mutex;
 use crate::{
-    BackendKind, CallError, Caller, CompileError, Config, Engine, GasMeteringKind, InterpreterCompilationCost, InterruptKind, Linker,
-    MemoryAccessError, MemoryProtection, Module, ModuleConfig, ProgramBlob, ProgramCounter, RawInstance, Reg, Segfault,
-    SetCacheSizeLimitArgs,
+    BackendKind, CallError, Caller, CompileError, Config, Engine, GasMeteringKind, InterpreterCompilationCost, InterpreterMemoryCost,
+    InterruptKind, Linker, MemoryAccessError, MemoryProtection, Module, ModuleConfig, ProgramBlob, ProgramCounter, RawInstance, Reg,
+    Segfault, SetCacheSizeLimitArgs,
 };
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -2045,6 +2045,649 @@ fn host_cache_clear_leaving_negative_gas_stops_the_next_run(config: Config, isa:
     assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
     assert_eq!(instance.reg(Reg::A0), 3);
     assert_eq!(instance.gas(), 100 - COMPILATION_COST - RUN_COST);
+}
+
+const TEST_MEMORY_COST: InterpreterMemoryCost = InterpreterMemoryCost {
+    per_page_zeroed: 1,
+    per_page_copied: 1000,
+};
+
+const MEMORY_COST_PAGE: u32 = 0x1000;
+const MEMORY_COST_STORED_VALUE: u32 = 0x12345678;
+
+fn memory_cost(zeroed_pages: i64, copied_pages: i64) -> i64 {
+    zeroed_pages * i64::from(TEST_MEMORY_COST.per_page_zeroed) + copied_pages * i64::from(TEST_MEMORY_COST.per_page_copied)
+}
+
+fn memory_cost_test_blob(isa: InstructionSetKind, rw_data: Vec<u8>, rw_data_size: u32, stack_size: u32) -> ProgramBlob {
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_rw_data(rw_data);
+    builder.set_rw_data_size(rw_data_size);
+    builder.set_stack_size(stack_size);
+    builder.set_code(
+        &[
+            asm::add_imm_32(A1, A1, 1),
+            asm::store_imm_indirect_u32(A0, 0, cast(MEMORY_COST_STORED_VALUE).bitwise_as_i32()),
+            asm::ret(),
+        ],
+        &[],
+    );
+    ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap()
+}
+
+fn instantiate_with_memory_cost(
+    engine: &Engine,
+    gas_metering: GasMeteringKind,
+    blob: ProgramBlob,
+    cost: Option<InterpreterMemoryCost>,
+) -> RawInstance {
+    let mut module_config = ModuleConfig::new();
+    module_config.set_gas_metering(Some(gas_metering));
+    module_config.set_aux_data_size(4 * MEMORY_COST_PAGE);
+    module_config.set_interpreter_memory_cost(cost);
+    Module::from_blob(engine, &module_config, blob).unwrap().instantiate().unwrap()
+}
+
+fn prepare_store(instance: &mut RawInstance, address: u32, gas: i64) {
+    instance.set_gas(gas);
+    instance.set_reg(Reg::RA, crate::RETURN_TO_HOST);
+    instance.set_reg(Reg::A0, u64::from(address));
+    instance.set_reg(Reg::A1, 0);
+    instance.set_next_program_counter(ProgramCounter(0));
+}
+
+fn store_and_get_gas_used(instance: &mut RawInstance, address: u32) -> i64 {
+    prepare_store(instance, address, 1_000_000);
+    match_interrupt!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(instance.read_u32(address).unwrap(), MEMORY_COST_STORED_VALUE);
+    1_000_000 - instance.gas()
+}
+
+fn memory_usage(rw_data_pages: u32, stack_pages: u32, aux_data_pages: u32) -> Option<crate::InterpreterMemoryUsage> {
+    Some(crate::InterpreterMemoryUsage {
+        rw_data: rw_data_pages * MEMORY_COST_PAGE,
+        stack: stack_pages * MEMORY_COST_PAGE,
+        aux_data: aux_data_pages * MEMORY_COST_PAGE,
+    })
+}
+
+struct MemoryCostTest {
+    engine: Engine,
+    blob: ProgramBlob,
+    memory_map: crate::MemoryMap,
+    block_gas: i64,
+}
+
+impl MemoryCostTest {
+    fn new(config: &Config, blob: ProgramBlob) -> Self {
+        let engine = Engine::new(config).unwrap();
+        let mut instance = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), None);
+        let memory_map = instance.module().memory_map().clone();
+        let block_gas = store_and_get_gas_used(&mut instance, memory_map.rw_data_address());
+        MemoryCostTest {
+            engine,
+            blob,
+            memory_map,
+            block_gas,
+        }
+    }
+
+    fn instantiate(&self, cost: Option<InterpreterMemoryCost>) -> RawInstance {
+        instantiate_with_memory_cost(&self.engine, GasMeteringKind::Sync, self.blob.clone(), cost)
+    }
+
+    fn memory_gas_used(&self, cost: Option<InterpreterMemoryCost>, addresses: &[u32]) -> Vec<i64> {
+        let mut instance = self.instantiate(cost);
+        addresses
+            .iter()
+            .map(|&address| store_and_get_gas_used(&mut instance, address) - self.block_gas)
+            .collect()
+    }
+}
+
+fn memory_cost_charges_rw_data_pages(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 64 * page, page));
+    let rw = test.memory_map.rw_data_address();
+    let ascending: Vec<u32> = (0..64).map(|n| rw + n * page).collect();
+    let powers_of_two: Vec<u32> = (0..=6).map(|k| rw + (1 << k) * page - 4).collect();
+    let far_end = [rw + 64 * page - 4, rw];
+
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &[rw, rw, rw + page - 4]),
+        vec![memory_cost(1, 0), 0, 0]
+    );
+    assert_eq!(test.memory_gas_used(Some(TEST_MEMORY_COST), &far_end), vec![memory_cost(64, 0), 0]);
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &ascending),
+        vec![memory_cost(1, 0); 64]
+    );
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &powers_of_two),
+        [1, 1, 2, 4, 8, 16, 32].map(|pages| memory_cost(pages, 0))
+    );
+
+    for addresses in [&far_end[..], &ascending, &powers_of_two] {
+        assert_eq!(test.memory_gas_used(None, addresses), vec![0; addresses.len()]);
+    }
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 0, 0));
+    store_and_get_gas_used(&mut instance, rw + 5 * page);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(6, 0, 0));
+    assert_eq!(instance.read_memory(rw, 5 * page).unwrap(), vec![0; cast(5 * page).to_usize()]);
+
+    let engine = Engine::new(&config).unwrap();
+    let blob = chain_of_blocks_test_blob(isa);
+    let mut instance_with_cost = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), Some(TEST_MEMORY_COST));
+    let mut instance_without_cost = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob, None);
+    assert_eq!(
+        run_and_get_gas_used(&mut instance_with_cost, ProgramCounter(0), 0),
+        run_and_get_gas_used(&mut instance_without_cost, ProgramCounter(0), 0)
+    );
+    assert_eq!(instance_with_cost.interpreter_memory_usage(), memory_usage(0, 0, 0));
+}
+
+fn memory_cost_charges_stack_pages(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    for (stack_pages, walk, last_step) in [
+        (32, [1, 2, 3, 4, 5, 8, 9, 16, 17, 32], (16, 16)),
+        (24, [1, 2, 3, 4, 5, 8, 9, 16, 17, 24], (8, 16)),
+    ] {
+        let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), page, stack_pages * page));
+        let high = test.memory_map.stack_address_high();
+        let walk = walk.map(|depth| high - depth * page);
+        let expected = [
+            memory_cost(1, 0),
+            memory_cost(1, 1),
+            memory_cost(2, 2),
+            0,
+            memory_cost(4, 4),
+            0,
+            memory_cost(8, 8),
+            0,
+            memory_cost(last_step.0, last_step.1),
+            0,
+        ];
+
+        assert_eq!(test.memory_gas_used(Some(TEST_MEMORY_COST), &walk), expected);
+        assert_eq!(
+            test.memory_gas_used(Some(TEST_MEMORY_COST), &[high - stack_pages * page, high - 4]),
+            vec![memory_cost(i64::from(stack_pages), 0), 0]
+        );
+        assert_eq!(test.memory_gas_used(None, &walk), vec![0; walk.len()]);
+
+        let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+        store_and_get_gas_used(&mut instance, high - 3 * page);
+        assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 4, 0));
+    }
+}
+
+fn memory_cost_out_of_gas_on_a_guest_store(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 8 * page, 8 * page));
+    let store_program_counter = test.blob.instructions().nth(1).unwrap().offset;
+    let targets = [
+        (test.memory_map.rw_data_address() + 8 * page - 4, memory_usage(8, 0, 0)),
+        (test.memory_map.stack_address_low(), memory_usage(0, 8, 0)),
+    ];
+
+    for gas_metering in [GasMeteringKind::Sync, GasMeteringKind::Async] {
+        for (address, usage_after_store) in targets {
+            let mut instance = instantiate_with_memory_cost(&test.engine, gas_metering, test.blob.clone(), Some(TEST_MEMORY_COST));
+            prepare_store(&mut instance, address, test.block_gas + memory_cost(8, 0) - 1);
+            assert_eq!(instance.run().unwrap(), InterruptKind::NotEnoughGas);
+            assert_eq!(instance.reg(Reg::A1), 1);
+            assert_eq!(instance.read_u32(address).unwrap(), 0);
+            assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 0, 0));
+
+            if gas_metering == GasMeteringKind::Async {
+                assert_eq!(instance.gas(), -1);
+                assert_eq!(instance.program_counter(), None);
+                assert_eq!(instance.next_program_counter(), None);
+                continue;
+            }
+
+            assert_eq!(instance.gas(), memory_cost(8, 0) - 1);
+            assert_eq!(instance.program_counter(), Some(store_program_counter));
+            assert_eq!(instance.next_program_counter(), Some(store_program_counter));
+            assert_eq!(instance.run().unwrap(), InterruptKind::NotEnoughGas);
+            assert_eq!(instance.gas(), memory_cost(8, 0) - 1);
+
+            instance.set_gas(memory_cost(8, 0));
+            assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
+            assert_eq!(instance.gas(), 0);
+            assert_eq!(instance.reg(Reg::A1), 1);
+            assert_eq!(instance.read_u32(address).unwrap(), MEMORY_COST_STORED_VALUE);
+            assert_eq!(instance.interpreter_memory_usage(), usage_after_store);
+        }
+    }
+}
+
+fn memory_cost_charges_host_writes(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 8 * page, 8 * page));
+    let rw = test.memory_map.rw_data_address();
+    let aux = test.memory_map.aux_data_address();
+    let stack_low = test.memory_map.stack_address_low();
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+
+    let mut gas = 1_000_000;
+    instance.set_gas(gas);
+    instance.write_memory(rw + 2 * page, &[1, 2, 3]).unwrap();
+    gas -= memory_cost(3, 0);
+    assert_eq!(instance.gas(), gas);
+
+    instance.zero_memory(rw + 2 * page + 1, 2 * page).unwrap();
+    gas -= memory_cost(2, 0);
+    assert_eq!(instance.gas(), gas);
+    assert_eq!(instance.read_memory(rw + 2 * page, 2).unwrap(), vec![1, 0]);
+
+    instance.write_memory(stack_low, &[4]).unwrap();
+    gas -= memory_cost(8, 0);
+    assert_eq!(instance.gas(), gas);
+
+    instance.write_memory(aux + 3 * page, &[5]).unwrap();
+    gas -= memory_cost(4, 0);
+    assert_eq!(instance.gas(), gas);
+
+    instance.write_memory(rw, &[6]).unwrap();
+    instance.zero_memory(stack_low + page, page).unwrap();
+    instance.write_memory(aux, &[7]).unwrap();
+    assert_eq!(instance.gas(), gas);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(5, 8, 4));
+    assert_eq!(instance.read_memory(stack_low, 1).unwrap(), vec![4]);
+    assert_eq!(instance.read_memory(aux + 3 * page, 1).unwrap(), vec![5]);
+}
+
+fn memory_cost_out_of_gas_on_a_host_write(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 8 * page, 8 * page));
+    let rw = test.memory_map.rw_data_address();
+    let targets = [
+        rw + page,
+        test.memory_map.stack_address_high() - page - 1,
+        test.memory_map.aux_data_address() + page,
+    ];
+
+    for address in targets {
+        let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+        instance.set_gas(memory_cost(2, 0) - 1);
+        assert!(matches!(
+            instance.write_memory(address, &[1]),
+            Err(MemoryAccessError::MemoryLimitReached)
+        ));
+        assert_eq!(instance.gas(), -1);
+        assert_eq!(instance.read_memory(address, 1).unwrap(), vec![0]);
+        assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 0, 0));
+
+        prepare_store(&mut instance, rw, -1);
+        assert_eq!(instance.run().unwrap(), InterruptKind::NotEnoughGas);
+        assert_eq!(instance.gas(), -1);
+        assert_eq!(instance.reg(Reg::A1), 0);
+
+        instance.set_gas(memory_cost(2, 0) - 1);
+        assert!(matches!(
+            instance.zero_memory(address, 1),
+            Err(MemoryAccessError::MemoryLimitReached)
+        ));
+        assert_eq!(instance.gas(), -1);
+
+        instance.set_gas(memory_cost(2, 0));
+        instance.write_memory(address, &[1]).unwrap();
+        assert_eq!(instance.gas(), 0);
+        assert_eq!(instance.read_memory(address, 1).unwrap(), vec![1]);
+    }
+}
+
+fn memory_cost_after_memory_reset(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 8 * page, 8 * page));
+    let rw = test.memory_map.rw_data_address();
+    let high = test.memory_map.stack_address_high();
+    let addresses = [rw + 8 * page - 4, rw, high - 4, high - 2 * page, high - 8 * page];
+    let expected = test.memory_gas_used(Some(TEST_MEMORY_COST), &addresses);
+    assert_eq!(
+        expected,
+        vec![memory_cost(8, 0), 0, memory_cost(1, 0), memory_cost(1, 1), memory_cost(6, 2)]
+    );
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    for _ in 0..3 {
+        let gas_used: Vec<i64> = addresses
+            .iter()
+            .map(|&address| store_and_get_gas_used(&mut instance, address) - test.block_gas)
+            .collect();
+        assert_eq!(gas_used, expected);
+        assert_eq!(instance.interpreter_memory_usage(), memory_usage(8, 8, 0));
+
+        instance.reset_memory().unwrap();
+        assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 0, 0));
+        assert_eq!(instance.read_u32(rw + 8 * page - 4).unwrap(), 0);
+    }
+}
+
+fn memory_cost_rw_data_payload(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let payload = |length: u32| -> Vec<u8> { (0..length).map(|n| cast(n % 251).truncate_to_u8()).collect() };
+
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, payload(3 * page), 3 * page, page));
+    let rw = test.memory_map.rw_data_address();
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &[rw + 3 * page - 4]),
+        vec![memory_cost(0, 3)]
+    );
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &[rw, rw + 3 * page - 4]),
+        vec![memory_cost(0, 1), memory_cost(0, 2)]
+    );
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    store_and_get_gas_used(&mut instance, rw + 3 * page - 4);
+    assert_eq!(instance.read_memory(rw, 3 * page - 4).unwrap(), payload(3 * page - 4));
+
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, payload(page + page / 2), 4 * page, page));
+    let rw = test.memory_map.rw_data_address();
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &[rw + 4 * page - 4]),
+        vec![memory_cost(2, 2)]
+    );
+    assert_eq!(
+        test.memory_gas_used(Some(TEST_MEMORY_COST), &[rw + page, rw + 4 * page - 4]),
+        vec![memory_cost(0, 2), memory_cost(2, 0)]
+    );
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    store_and_get_gas_used(&mut instance, rw + 4 * page - 4);
+    let mut expected = payload(page + page / 2);
+    expected.resize(cast(4 * page - 4).to_usize(), 0);
+    assert_eq!(instance.read_memory(rw, 4 * page - 4).unwrap(), expected);
+}
+
+fn memory_cost_heap_growth(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 2 * page, page));
+    let rw = test.memory_map.rw_data_address();
+    let heap_gas_used = |addresses: &[u32]| -> Vec<i64> {
+        let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+        assert!(instance.sbrk(6 * page).unwrap().is_some());
+        addresses
+            .iter()
+            .map(|&address| store_and_get_gas_used(&mut instance, address) - test.block_gas)
+            .collect()
+    };
+
+    assert_eq!(
+        heap_gas_used(&[rw, rw + page, rw + 3 * page, rw + 7 * page]),
+        vec![memory_cost(1, 0), memory_cost(1, 0), memory_cost(2, 2), memory_cost(4, 4)]
+    );
+    assert_eq!(heap_gas_used(&[rw + 7 * page, rw]), vec![memory_cost(8, 0), 0]);
+    assert_eq!(heap_gas_used(&[rw + 2 * page]), vec![memory_cost(3, 0)]);
+}
+
+fn memory_cost_out_of_range_and_memory_limits(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let test = MemoryCostTest::new(&config, memory_cost_test_blob(isa, Vec::new(), 8 * page, 8 * page));
+    let rw = test.memory_map.rw_data_address();
+    let trap_gas_used = |instance: &mut RawInstance, address: u32| -> i64 {
+        prepare_store(instance, address, 1_000_000);
+        assert_eq!(instance.run().unwrap(), InterruptKind::Trap);
+        1_000_000 - instance.gas()
+    };
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    assert_eq!(trap_gas_used(&mut instance, rw + 8 * page), test.block_gas);
+    assert_eq!(trap_gas_used(&mut instance, rw - 4), test.block_gas);
+    assert_eq!(
+        trap_gas_used(&mut instance, test.memory_map.stack_address_low() - 4),
+        test.block_gas
+    );
+    assert_eq!(trap_gas_used(&mut instance, test.memory_map.aux_data_address()), test.block_gas);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(0, 0, 0));
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    instance.set_interpreter_max_allocation_size(Some(cast(2 * page).to_usize()));
+    assert_eq!(
+        store_and_get_gas_used(&mut instance, rw + 2 * page - 4),
+        test.block_gas + memory_cost(2, 0)
+    );
+    assert_eq!(trap_gas_used(&mut instance, rw + 2 * page), test.block_gas);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(2, 0, 0));
+
+    let mut instance = test.instantiate(Some(TEST_MEMORY_COST));
+    instance.set_interpreter_guest_memory_limit(Some(cast(3 * page).to_usize()));
+    assert_eq!(
+        store_and_get_gas_used(&mut instance, rw + 3 * page - 4),
+        test.block_gas + memory_cost(3, 0)
+    );
+    assert_eq!(
+        trap_gas_used(&mut instance, test.memory_map.stack_address_high() - 4),
+        test.block_gas
+    );
+    assert_eq!(trap_gas_used(&mut instance, rw + 3 * page), test.block_gas);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(3, 0, 0));
+}
+
+fn memory_cost_memset(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) || !isa.supports_opcode(Opcode::memset) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.set_rw_data_size(4 * page);
+    builder.set_code(&[asm::memset(), asm::ret()], &[]);
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let engine = Engine::new(&config).unwrap();
+    let rw = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), None)
+        .module()
+        .memory_map()
+        .rw_data_address();
+
+    let count = 3 * page;
+    let prepare = |instance: &mut RawInstance, gas: i64| {
+        instance.set_gas(gas);
+        instance.set_reg(Reg::RA, crate::RETURN_TO_HOST);
+        instance.set_reg(Reg::A0, u64::from(rw));
+        instance.set_reg(Reg::A1, 0xab);
+        instance.set_reg(Reg::A2, u64::from(count));
+        instance.set_next_program_counter(ProgramCounter(0));
+    };
+
+    let mut instance = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), None);
+    prepare(&mut instance, 1_000_000);
+    assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
+    let gas_used = 1_000_000 - instance.gas();
+
+    let mut instance = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), Some(TEST_MEMORY_COST));
+    prepare(&mut instance, 1_000_000);
+    assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(1_000_000 - instance.gas(), gas_used + memory_cost(3, 0));
+    assert_eq!(instance.read_memory(rw, count).unwrap(), vec![0xab; cast(count).to_usize()]);
+
+    let mut instance = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), Some(TEST_MEMORY_COST));
+    prepare(&mut instance, gas_used + memory_cost(3, 0) - 1);
+    assert_eq!(instance.run().unwrap(), InterruptKind::NotEnoughGas);
+    assert_eq!(instance.reg(Reg::A2), 1);
+    assert_eq!(instance.gas(), 0);
+    instance.set_gas(1);
+    assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(instance.gas(), 0);
+
+    let gas_before_the_third_page = gas_used - i64::from(page) + memory_cost(2, 0);
+    let mut instance = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob, Some(TEST_MEMORY_COST));
+    prepare(&mut instance, gas_before_the_third_page + 1);
+    assert_eq!(instance.run().unwrap(), InterruptKind::NotEnoughGas);
+    assert_eq!(instance.reg(Reg::A0), u64::from(rw + 2 * page));
+    assert_eq!(instance.reg(Reg::A2), u64::from(page));
+    assert_eq!(instance.gas(), 1);
+    assert_eq!(instance.interpreter_memory_usage(), memory_usage(2, 0, 0));
+    instance.set_gas(i64::from(page) + memory_cost(1, 0));
+    assert_eq!(instance.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(instance.gas(), 0);
+    assert_eq!(instance.read_memory(rw, count).unwrap(), vec![0xab; cast(count).to_usize()]);
+}
+
+fn memory_cost_is_visible_to_the_host_at_each_host_call(config: Config, isa: InstructionSetKind) {
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        return;
+    }
+
+    let _ = env_logger::try_init();
+    let page = MEMORY_COST_PAGE;
+    let mut builder = ProgramBlobBuilder::new(isa);
+    builder.add_export_by_basic_block(0, b"main");
+    builder.add_import(b"hostfn");
+    builder.set_rw_data_size(4 * page);
+    builder.set_stack_size(4 * page);
+    builder.set_code(
+        &[
+            asm::store_imm_indirect_u32(A0, 0, 1),
+            asm::ecalli(0),
+            asm::store_imm_indirect_u32(A1, 0, 2),
+            asm::ecalli(0),
+            asm::ret(),
+        ],
+        &[],
+    );
+    let blob = ProgramBlob::parse(builder.into_vec().unwrap().into()).unwrap();
+    let engine = Engine::new(&config).unwrap();
+    let mut with_cost = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob.clone(), Some(TEST_MEMORY_COST));
+    let mut without_cost = instantiate_with_memory_cost(&engine, GasMeteringKind::Sync, blob, None);
+    let memory_map = with_cost.module().memory_map().clone();
+    let entry_point = with_cost.module().exports().next().unwrap().program_counter();
+    let arguments = [
+        u64::from(memory_map.rw_data_address() + 4 * page - 4),
+        u64::from(memory_map.stack_address_high() - 4 * page),
+    ];
+
+    for instance in [&mut with_cost, &mut without_cost] {
+        instance.prepare_call_untyped(entry_point, &arguments);
+        instance.set_gas(1_000_000);
+    }
+
+    let host_fee = 10;
+    let mut expected_difference = 0;
+    let steps = [
+        (memory_cost(4, 0), memory_map.stack_address_high() - 4, memory_cost(1, 0)),
+        (memory_cost(3, 1), memory_map.aux_data_address() + 2 * page, memory_cost(3, 0)),
+    ];
+
+    for (guest_memory_gas, host_write_address, host_memory_gas) in steps {
+        assert_eq!(with_cost.run().unwrap(), InterruptKind::Ecalli(0));
+        assert_eq!(without_cost.run().unwrap(), InterruptKind::Ecalli(0));
+        expected_difference += guest_memory_gas;
+        assert_eq!(without_cost.gas() - with_cost.gas(), expected_difference);
+
+        for instance in [&mut with_cost, &mut without_cost] {
+            instance.write_memory(host_write_address, &[3]).unwrap();
+            instance.set_gas(instance.gas() - host_fee);
+        }
+
+        expected_difference += host_memory_gas;
+        assert_eq!(without_cost.gas() - with_cost.gas(), expected_difference);
+    }
+
+    assert_eq!(with_cost.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(without_cost.run().unwrap(), InterruptKind::Finished);
+    assert_eq!(without_cost.gas() - with_cost.gas(), expected_difference);
+    assert_eq!(with_cost.interpreter_memory_usage(), memory_usage(4, 4, 3));
+}
+
+fn memory_cost_errors(config: Config, isa: InstructionSetKind) {
+    let _ = env_logger::try_init();
+    let engine = Engine::new(&config).unwrap();
+    let blob = memory_cost_test_blob(isa, Vec::new(), MEMORY_COST_PAGE, MEMORY_COST_PAGE);
+    let zero_cost = InterpreterMemoryCost {
+        per_page_zeroed: 0,
+        per_page_copied: 0,
+    };
+    let copy_cost = InterpreterMemoryCost {
+        per_page_zeroed: 0,
+        per_page_copied: 1,
+    };
+    let module_with = |gas_metering: Option<GasMeteringKind>, cost: InterpreterMemoryCost| {
+        let mut module_config = ModuleConfig::new();
+        module_config.set_gas_metering(gas_metering);
+        module_config.set_interpreter_memory_cost(Some(cost));
+        Module::from_blob(&engine, &module_config, blob.clone())
+    };
+
+    assert!(module_with(Some(GasMeteringKind::Sync), zero_cost).is_ok());
+    assert!(module_with(None, zero_cost).is_ok());
+    if config.backend() != Some(crate::BackendKind::Interpreter) {
+        assert!(module_with(Some(GasMeteringKind::Sync), TEST_MEMORY_COST).is_err());
+        assert!(module_with(Some(GasMeteringKind::Sync), copy_cost).is_err());
+        let instance = module_with(Some(GasMeteringKind::Sync), zero_cost).unwrap().instantiate().unwrap();
+        assert_eq!(instance.interpreter_memory_usage(), None);
+        return;
+    }
+
+    assert!(module_with(Some(GasMeteringKind::Sync), TEST_MEMORY_COST).is_ok());
+    assert!(module_with(Some(GasMeteringKind::Async), copy_cost).is_ok());
+    assert!(module_with(None, TEST_MEMORY_COST).is_err());
+
+    let mut dynamic_paging_config = config;
+    dynamic_paging_config.set_allow_dynamic_paging(true);
+    let dynamic_paging_engine = Engine::new(&dynamic_paging_config).unwrap();
+    let mut module_config = ModuleConfig::new();
+    module_config.set_gas_metering(Some(GasMeteringKind::Sync));
+    module_config.set_dynamic_paging(true);
+    let instance = Module::from_blob(&dynamic_paging_engine, &module_config, blob.clone())
+        .unwrap()
+        .instantiate()
+        .unwrap();
+    assert_eq!(instance.interpreter_memory_usage(), None);
+    module_config.set_interpreter_memory_cost(Some(TEST_MEMORY_COST));
+    assert!(Module::from_blob(&dynamic_paging_engine, &module_config, blob).is_err());
 }
 
 fn step_tracing_invalid_store(engine_config: Config, isa: InstructionSetKind) {
@@ -7563,6 +8206,10 @@ fn module_cache(mut config: Config, isa: InstructionSetKind) {
     module_config_with_cost.set_interpreter_compilation_cost(Some(TEST_COMPILATION_COST));
     assert!(Module::from_cache(&engine_with_cache, &module_config_with_cost, &blob).is_none());
 
+    let mut module_config_with_memory_cost = ModuleConfig::new();
+    module_config_with_memory_cost.set_interpreter_memory_cost(Some(TEST_MEMORY_COST));
+    assert!(Module::from_cache(&engine_with_cache, &module_config_with_memory_cost, &blob).is_none());
+
     assert!(Module::from_cache(&engine_without_cache, &Default::default(), &blob).is_none());
     let module_without_cache_1 = Module::from_blob(&engine_without_cache, &Default::default(), blob.clone()).unwrap();
     assert!(Module::from_cache(&engine_without_cache, &Default::default(), &blob).is_none());
@@ -7839,6 +8486,19 @@ run_tests! {
     reset_interpreter_cache_restarts_the_epoch_count
     epoch_wrap_without_block_gas_metering_charges_nothing
     host_cache_clear_leaving_negative_gas_stops_the_next_run
+
+    memory_cost_charges_rw_data_pages
+    memory_cost_charges_stack_pages
+    memory_cost_out_of_gas_on_a_guest_store
+    memory_cost_charges_host_writes
+    memory_cost_out_of_gas_on_a_host_write
+    memory_cost_after_memory_reset
+    memory_cost_rw_data_payload
+    memory_cost_heap_growth
+    memory_cost_out_of_range_and_memory_limits
+    memory_cost_memset
+    memory_cost_is_visible_to_the_host_at_each_host_call
+    memory_cost_errors
 
     memset_basic
     memset_with_dynamic_paging

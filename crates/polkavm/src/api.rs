@@ -9,7 +9,7 @@ use polkavm_common::cast::cast;
 use polkavm_common::program::{FrameKind, Imports, InstructionSetKind, Instructions, JumpTable, ProgramBlob, Reg};
 use polkavm_common::utils::{ArcBytes, AsUninitSliceMut, B32, B64};
 
-use crate::config::{BackendKind, Config, GasMeteringKind, InterpreterCompilationCost, ModuleConfig, SandboxKind};
+use crate::config::{BackendKind, Config, GasMeteringKind, InterpreterCompilationCost, InterpreterMemoryCost, ModuleConfig, SandboxKind};
 use crate::error::{bail, Error};
 use crate::gas::{CostModel, CostModelKind, GasVisitor};
 use crate::interpreter::InterpretedInstance;
@@ -279,6 +279,7 @@ pub(crate) struct ModulePrivate {
 
     is_per_instruction_metering: bool,
     interpreter_compilation_cost: Option<InterpreterCompilationCost>,
+    interpreter_memory_cost: Option<InterpreterMemoryCost>,
 }
 
 /// A compiled PolkaVM program module.
@@ -317,6 +318,10 @@ impl Module {
 
     pub(crate) fn interpreter_compilation_cost(&self) -> Option<InterpreterCompilationCost> {
         self.state().interpreter_compilation_cost
+    }
+
+    pub(crate) fn interpreter_memory_cost(&self) -> Option<InterpreterMemoryCost> {
+        self.state().interpreter_memory_cost
     }
 
     pub(crate) fn is_strict(&self) -> bool {
@@ -433,6 +438,24 @@ impl Module {
 
         if engine.crosscheck && engine.selected_backend != BackendKind::Interpreter && config.interpreter_compilation_cost.is_some() {
             return Err(Error::from_static_str("compilation cost is not supported when crosschecking").into());
+        }
+
+        let interpreter_memory_cost = config
+            .interpreter_memory_cost
+            .filter(|cost| cost.per_page_zeroed != 0 || cost.per_page_copied != 0);
+
+        if interpreter_memory_cost.is_some() {
+            if engine.selected_backend != BackendKind::Interpreter {
+                return Err(Error::from_static_str("memory cost is only supported by the interpreter").into());
+            }
+
+            if config.dynamic_paging {
+                return Err(Error::from_static_str("memory cost is not supported with dynamic paging").into());
+            }
+
+            if config.gas_metering.is_none() {
+                return Err(Error::from_static_str("memory cost requires gas metering").into());
+            }
         }
 
         log::trace!(
@@ -705,6 +728,7 @@ impl Module {
             cost_model,
             is_per_instruction_metering: config.is_per_instruction_metering,
             interpreter_compilation_cost: config.interpreter_compilation_cost,
+            interpreter_memory_cost,
 
             #[cfg(feature = "module-cache")]
             module_key,
@@ -1057,6 +1081,14 @@ if_compiler_is_supported! {
             Interpreted(InterpretedInstance),
         }
     }
+}
+
+#[non_exhaustive]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub struct InterpreterMemoryUsage {
+    pub rw_data: u32,
+    pub stack: u32,
+    pub aux_data: u32,
 }
 
 /// The host failed to access the guest's memory.
@@ -2065,6 +2097,15 @@ impl RawInstance {
         #[allow(irrefutable_let_patterns)]
         if let InstanceBackend::Interpreted(ref backend) = self.backend {
             Some(backend.interpreter_cache_size())
+        } else {
+            None
+        }
+    }
+
+    pub fn interpreter_memory_usage(&self) -> Option<InterpreterMemoryUsage> {
+        #[allow(irrefutable_let_patterns)]
+        if let InstanceBackend::Interpreted(ref backend) = self.backend {
+            backend.memory_usage()
         } else {
             None
         }

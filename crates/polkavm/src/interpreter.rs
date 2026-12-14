@@ -3,7 +3,8 @@
 #![allow(clippy::unused_self)]
 #![allow(clippy::needless_pass_by_ref_mut)]
 #![deny(clippy::as_conversions)]
-use crate::api::{MemoryAccessError, MemoryProtection, Module, RegValue, SetCacheSizeLimitArgs};
+use crate::api::{InterpreterMemoryUsage, MemoryAccessError, MemoryProtection, Module, RegValue, SetCacheSizeLimitArgs};
+use crate::config::InterpreterMemoryCost;
 use crate::error::Error;
 use crate::gas::{CostModelKind, GasVisitor};
 use crate::utils::{InterruptKind, Segfault};
@@ -113,6 +114,12 @@ struct StandardMemory {
     stack_address_low: u32,
     stack_address_high: u32,
 
+    memory_cost: Option<InterpreterMemoryCost>,
+    page_size: usize,
+    rw_data_declared_size: usize,
+    rw_data_reserved: usize,
+    aux_reserved: usize,
+
     _align: CacheAligned<()>,
 
     aux_data_address: u32,
@@ -142,6 +149,12 @@ impl StandardMemory {
 
             max_allocation_size: usize::MAX,
             guest_memory_limit: usize::MAX,
+
+            memory_cost: None,
+            page_size: 0,
+            rw_data_declared_size: 0,
+            rw_data_reserved: 0,
+            aux_reserved: 0,
 
             aux_data_address: 0,
             stack_address_low: 0,
@@ -232,6 +245,86 @@ enum PrepareWriteResult {
     Ok(Range<usize>),
     OutOfRangeAccess,
     MemoryLimitReached,
+    NotEnoughGas(i64),
+}
+
+enum GrowError {
+    MemoryLimitReached,
+    NotEnoughGas(i64),
+}
+
+fn charge_for_memory(gas: &mut i64, cost: InterpreterMemoryCost, zeroed_pages: usize, copied_pages: usize) -> Result<(), GrowError> {
+    let total = u64::from(cost.per_page_zeroed)
+        .saturating_mul(cast(zeroed_pages).to_u64())
+        .saturating_add(u64::from(cost.per_page_copied).saturating_mul(cast(copied_pages).to_u64()));
+
+    let new_gas = gas.saturating_sub_unsigned(total);
+    if new_gas < 0 {
+        return Err(GrowError::NotEnoughGas(new_gas));
+    }
+
+    *gas = new_gas;
+    Ok(())
+}
+
+impl GrowError {
+    fn into_host_error(self, gas: &mut i64) -> MemoryAccessError {
+        if let GrowError::NotEnoughGas(new_gas) = self {
+            *gas = new_gas;
+        }
+
+        MemoryAccessError::MemoryLimitReached
+    }
+}
+
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn grow_region_charged(
+    buffer: &mut Vec<u8>,
+    reserved: &mut usize,
+    payload: &[u8],
+    minimum_reservation: usize,
+    memory_available: usize,
+    page_size: usize,
+    required_size: usize,
+    cost: InterpreterMemoryCost,
+    gas: &mut i64,
+) -> Result<(), GrowError> {
+    if required_size > memory_available {
+        return Err(GrowError::MemoryLimitReached);
+    }
+
+    let new_length = required_size.next_multiple_of(page_size).min(memory_available);
+    let old_pages = buffer.len().div_ceil(page_size);
+    let payload_pages = payload.len().min(new_length).div_ceil(page_size).saturating_sub(old_pages);
+    let zeroed_pages = new_length.div_ceil(page_size) - old_pages - payload_pages;
+    let reservation = (new_length > *reserved).then(|| {
+        if new_length <= minimum_reservation {
+            minimum_reservation.min(memory_available)
+        } else {
+            new_length.checked_next_power_of_two().unwrap_or(usize::MAX).min(memory_available)
+        }
+    });
+
+    let moved_pages = if reservation.is_some() { old_pages } else { 0 };
+    charge_for_memory(gas, cost, zeroed_pages, payload_pages + moved_pages)?;
+
+    if let Some(reservation) = reservation {
+        if buffer.capacity() < reservation {
+            let mut new_buffer = Vec::with_capacity(reservation);
+            new_buffer.extend_from_slice(buffer);
+            *buffer = new_buffer;
+        }
+
+        *reserved = reservation;
+    }
+
+    if buffer.len() < payload.len() {
+        buffer.extend_from_slice(&payload[buffer.len()..new_length.min(payload.len())]);
+    }
+
+    buffer.resize(new_length, 0);
+    Ok(())
 }
 
 impl StandardMemory {
@@ -312,7 +405,7 @@ impl StandardMemory {
         })
     }
 
-    fn zero_or_write_memory(&mut self, address: u32, contents: SliceOrLength) -> Result<(), MemoryAccessError> {
+    fn zero_or_write_memory(&mut self, address: u32, contents: SliceOrLength, gas: &mut i64) -> Result<(), MemoryAccessError> {
         if address >= self.aux_data_address {
             let range = {
                 let offset = cast(address - self.aux_data_address).to_usize();
@@ -325,8 +418,8 @@ impl StandardMemory {
             }
 
             if range.end <= self.accessible_aux_size {
-                if !self.aux_resize(range.end) {
-                    return Err(MemoryAccessError::MemoryLimitReached);
+                if let Err(error) = self.aux_grow(range.end, gas) {
+                    return Err(error.into_host_error(gas));
                 }
 
                 if let Some(target) = self.aux.get_mut(range) {
@@ -335,7 +428,7 @@ impl StandardMemory {
                 }
             }
         } else if address >= self.stack_address_low {
-            match self.prepare_stack_write(cast(address).to_usize(), contents.len()) {
+            match self.prepare_stack_write(cast(address).to_usize(), contents.len(), gas) {
                 PrepareWriteResult::Ok(range) => {
                     if let Some(target) = self.stack.get_mut(range) {
                         contents.copy_into(target);
@@ -344,6 +437,9 @@ impl StandardMemory {
                 }
                 PrepareWriteResult::MemoryLimitReached => {
                     return Err(MemoryAccessError::MemoryLimitReached);
+                }
+                PrepareWriteResult::NotEnoughGas(new_gas) => {
+                    return Err(GrowError::NotEnoughGas(new_gas).into_host_error(gas));
                 }
                 PrepareWriteResult::OutOfRangeAccess => {}
             }
@@ -359,12 +455,13 @@ impl StandardMemory {
             }
 
             if range.end <= self.rw_data_size {
-                if self.rw_data_resize(range.end) {
-                    contents.copy_into(&mut self.rw_data[range]);
-                    return Ok(());
-                } else {
-                    return Err(MemoryAccessError::MemoryLimitReached);
-                }
+                return match self.rw_data_grow(range.end, gas) {
+                    Ok(()) => {
+                        contents.copy_into(&mut self.rw_data[range]);
+                        Ok(())
+                    }
+                    Err(error) => Err(error.into_host_error(gas)),
+                };
             }
         }
 
@@ -374,13 +471,27 @@ impl StandardMemory {
         })
     }
 
-    fn write_memory(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryAccessError> {
-        self.zero_or_write_memory(address, SliceOrLength::Slice(data))
+    fn write_memory(&mut self, address: u32, data: &[u8], gas: &mut i64) -> Result<(), MemoryAccessError> {
+        self.zero_or_write_memory(address, SliceOrLength::Slice(data), gas)
     }
 
-    fn zero_memory(&mut self, address: u32, length: u32, memory_protection: Option<MemoryProtection>) -> Result<(), MemoryAccessError> {
+    fn zero_memory(
+        &mut self,
+        address: u32,
+        length: u32,
+        memory_protection: Option<MemoryProtection>,
+        gas: &mut i64,
+    ) -> Result<(), MemoryAccessError> {
         debug_assert!(memory_protection.is_none());
-        self.zero_or_write_memory(address, SliceOrLength::Length(cast(length).to_usize()))
+        self.zero_or_write_memory(address, SliceOrLength::Length(cast(length).to_usize()), gas)
+    }
+
+    fn memory_usage(&self) -> InterpreterMemoryUsage {
+        InterpreterMemoryUsage {
+            rw_data: cast(self.rw_data.len()).to_u32_or_debug_panic(),
+            stack: cast(self.stack.len()).to_u32_or_debug_panic(),
+            aux_data: cast(self.aux.len()).to_u32_or_debug_panic(),
+        }
     }
 
     fn heap_size(&self) -> u32 {
@@ -442,6 +553,102 @@ impl StandardMemory {
         self.stack_address_low_resident = self.stack_address_high;
         self.rw_data_address = memory_map.rw_data_address();
         self.ro_data_address = memory_map.ro_data_address();
+
+        self.memory_cost = module.interpreter_memory_cost();
+        self.page_size = cast(memory_map.page_size()).to_usize();
+        self.rw_data_declared_size = self.rw_data_size;
+        self.rw_data_reserved = 0;
+        self.aux_reserved = 0;
+    }
+
+    fn rw_data_grow(&mut self, required_size: usize, gas: &mut i64) -> Result<(), GrowError> {
+        let Some(cost) = self.memory_cost else {
+            return if self.rw_data_resize(required_size) {
+                Ok(())
+            } else {
+                Err(GrowError::MemoryLimitReached)
+            };
+        };
+
+        let memory_available = self
+            .guest_memory_limit
+            .saturating_sub(self.stack.len() + self.aux_reserved)
+            .min(self.max_allocation_size);
+
+        grow_region_charged(
+            &mut self.rw_data,
+            &mut self.rw_data_reserved,
+            &self.rw_data_original[..],
+            self.rw_data_declared_size,
+            memory_available,
+            self.page_size,
+            required_size,
+            cost,
+            gas,
+        )
+    }
+
+    fn aux_grow(&mut self, required_size: usize, gas: &mut i64) -> Result<(), GrowError> {
+        let Some(cost) = self.memory_cost else {
+            return if self.aux_resize(required_size) {
+                Ok(())
+            } else {
+                Err(GrowError::MemoryLimitReached)
+            };
+        };
+
+        let memory_available = self
+            .guest_memory_limit
+            .saturating_sub(self.stack.len() + self.rw_data_reserved)
+            .min(self.max_allocation_size);
+
+        grow_region_charged(
+            &mut self.aux,
+            &mut self.aux_reserved,
+            &[],
+            self.accessible_aux_size,
+            memory_available,
+            self.page_size,
+            required_size,
+            cost,
+            gas,
+        )
+    }
+
+    fn stack_grow(&mut self, required_size: usize, gas: &mut i64) -> Result<(), GrowError> {
+        let Some(cost) = self.memory_cost else {
+            return if self.stack_resize(required_size) {
+                Ok(())
+            } else {
+                Err(GrowError::MemoryLimitReached)
+            };
+        };
+
+        let memory_available = self
+            .guest_memory_limit
+            .saturating_sub(self.rw_data_reserved + self.aux_reserved)
+            .min(self.max_allocation_size);
+
+        if required_size > memory_available {
+            return Err(GrowError::MemoryLimitReached);
+        }
+
+        let new_length = required_size
+            .checked_next_power_of_two()
+            .unwrap_or(usize::MAX)
+            .max(self.page_size)
+            .min(self.stack_size)
+            .min(memory_available);
+
+        let old_pages = self.stack.len().div_ceil(self.page_size);
+        charge_for_memory(gas, cost, new_length.div_ceil(self.page_size) - old_pages, old_pages)?;
+
+        let mut new_stack = Vec::with_capacity(new_length);
+        new_stack.resize(new_length - self.stack.len(), 0);
+        new_stack.extend_from_slice(&self.stack);
+        self.stack = new_stack;
+        self.stack_address_low_resident = self.stack_address_high - cast(self.stack.len()).to_u32_or_debug_panic();
+        Ok(())
     }
 
     #[must_use]
@@ -518,7 +725,7 @@ impl StandardMemory {
     }
 
     #[must_use]
-    fn prepare_stack_write(&mut self, address: usize, length: usize) -> PrepareWriteResult {
+    fn prepare_stack_write(&mut self, address: usize, length: usize, gas: &mut i64) -> PrepareWriteResult {
         let stack_hi = cast(self.stack_address_high).to_usize();
         if address + length > stack_hi {
             return PrepareWriteResult::OutOfRangeAccess;
@@ -530,8 +737,10 @@ impl StandardMemory {
                 return PrepareWriteResult::OutOfRangeAccess;
             }
 
-            if !self.stack_resize(required_size) {
-                return PrepareWriteResult::MemoryLimitReached;
+            match self.stack_grow(required_size, gas) {
+                Ok(()) => {}
+                Err(GrowError::MemoryLimitReached) => return PrepareWriteResult::MemoryLimitReached,
+                Err(GrowError::NotEnoughGas(new_gas)) => return PrepareWriteResult::NotEnoughGas(new_gas),
             }
         }
 
@@ -579,7 +788,10 @@ impl StandardMemory {
         }
 
         if address >= Self::memory_state(instance).stack_address_low {
-            match Self::memory_state_mut(instance).prepare_stack_write(cast(address).to_usize(), core::mem::size_of::<T>()) {
+            match instance
+                .standard_memory
+                .prepare_stack_write(cast(address).to_usize(), core::mem::size_of::<T>(), &mut instance.gas)
+            {
                 PrepareWriteResult::Ok(range) => {
                     if let Some(subslice) = Self::memory_state_mut(instance).stack.get_mut(range) {
                         let value = T::into_bytes(value);
@@ -591,6 +803,9 @@ impl StandardMemory {
                 }
                 PrepareWriteResult::OutOfRangeAccess => instance.on_store_trap::<T, DEBUG>(address),
                 PrepareWriteResult::MemoryLimitReached => instance.on_store_trap_due_to_memory_limit::<T, DEBUG>(address),
+                PrepareWriteResult::NotEnoughGas(new_gas) => {
+                    instance.on_store_not_enough_gas::<T, DEBUG>(compiled_offset, address, new_gas)
+                }
             }
         } else if address >= Self::memory_state(instance).rw_data_address {
             let range = range!(Self::memory_state(instance).rw_data_address);
@@ -604,8 +819,12 @@ impl StandardMemory {
                 return instance.on_store_trap::<T, DEBUG>(address);
             }
 
-            if !Self::memory_state_mut(instance).rw_data_resize(range.end) {
-                return instance.on_store_trap_due_to_memory_limit::<T, DEBUG>(address);
+            match instance.standard_memory.rw_data_grow(range.end, &mut instance.gas) {
+                Ok(()) => {}
+                Err(GrowError::MemoryLimitReached) => return instance.on_store_trap_due_to_memory_limit::<T, DEBUG>(address),
+                Err(GrowError::NotEnoughGas(new_gas)) => {
+                    return instance.on_store_not_enough_gas::<T, DEBUG>(compiled_offset, address, new_gas)
+                }
             }
 
             if let Some(subslice) = Self::memory_state_mut(instance).rw_data.get_mut(range) {
@@ -1807,13 +2026,23 @@ impl InterpretedInstance {
     }
 
     pub fn write_memory(&mut self, address: u32, data: &[u8]) -> Result<(), MemoryAccessError> {
-        access_memory_mut!(self, self.memory_kind(), |memory| { memory.write_memory(address, data) })
+        if self.memory_kind() == MEMORY_STANDARD {
+            self.standard_memory.write_memory(address, data, &mut self.gas)
+        } else {
+            self.dynamic_memory.write_memory(address, data)
+        }
     }
 
     pub fn zero_memory(&mut self, address: u32, length: u32, memory_protection: Option<MemoryProtection>) -> Result<(), MemoryAccessError> {
-        access_memory_mut!(self, self.memory_kind(), |memory| {
-            memory.zero_memory(address, length, memory_protection)
-        })
+        if self.memory_kind() == MEMORY_STANDARD {
+            self.standard_memory.zero_memory(address, length, memory_protection, &mut self.gas)
+        } else {
+            self.dynamic_memory.zero_memory(address, length, memory_protection)
+        }
+    }
+
+    pub fn memory_usage(&self) -> Option<InterpreterMemoryUsage> {
+        (self.memory_kind() == MEMORY_STANDARD).then(|| self.standard_memory.memory_usage())
     }
 
     pub fn change_memory_protection(&mut self, address: u32, length: u32, protection: MemoryProtection) -> Result<(), MemoryAccessError> {
@@ -2690,6 +2919,22 @@ impl InterpretedInstance {
         }
 
         trap_impl::<DEBUG>(self, self.program_counter)
+    }
+
+    #[must_use]
+    #[cold]
+    #[inline(never)]
+    fn on_store_not_enough_gas<T: StoreTy, const DEBUG: bool>(&mut self, compiled_offset: Target, address: u32, new_gas: i64) -> Target {
+        if DEBUG {
+            log::debug!(
+                "Store of {length} bytes to 0x{address:x} failed: not enough gas to grow memory! (pc = {program_counter}, cycle = {cycle})",
+                length = core::mem::size_of::<T>(),
+                program_counter = self.program_counter,
+                cycle = self.cycle_counter
+            );
+        }
+
+        not_enough_gas_impl::<DEBUG>(self, compiled_offset, self.program_counter, new_gas)
     }
 
     #[cold]
@@ -3744,13 +3989,17 @@ define_interpreter! {
                 break;
             }
 
-            result = visitor.store::<M, u8, DEBUG>(compiled_offset, program_counter, value, None, cast(dst).bitwise_as_i32());
-            if result != next_instruction {
-                break;
-            }
-
             if gas_metering_enabled {
                 visitor.gas -= 1;
+            }
+
+            result = visitor.store::<M, u8, DEBUG>(compiled_offset, program_counter, value, None, cast(dst).bitwise_as_i32());
+            if result != next_instruction {
+                if gas_metering_enabled {
+                    visitor.gas += 1;
+                }
+
+                break;
             }
 
             dst += 1;

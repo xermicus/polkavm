@@ -150,9 +150,12 @@ pub mod program {
 
 pub type Gas = i64;
 
-pub use crate::api::{CompileError, Engine, MemoryAccessError, MemoryProtection, Module, RawInstance, RegValue, SetCacheSizeLimitArgs};
+pub use crate::api::{
+    CompileError, Engine, InterpreterMemoryUsage, MemoryAccessError, MemoryProtection, Module, RawInstance, RegValue, SetCacheSizeLimitArgs,
+};
 pub use crate::config::{
-    BackendKind, Config, CorePinning, CustomCodegen, GasMeteringKind, InterpreterCompilationCost, ModuleConfig, SandboxKind,
+    BackendKind, Config, CorePinning, CustomCodegen, GasMeteringKind, InterpreterCompilationCost, InterpreterMemoryCost, ModuleConfig,
+    SandboxKind,
 };
 pub use crate::error::Error;
 pub use crate::gas::{Cost, CostModel, CostModelKind, CostModelRef};
